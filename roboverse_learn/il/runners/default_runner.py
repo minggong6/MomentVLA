@@ -280,6 +280,10 @@ class DefaultRunner(BaseRunner):
                             "epoch": self.epoch,
                             "lr": lr_scheduler.get_last_lr()[0],
                         }
+                        # Optional policy metrics (e.g. nominal_innovation). Backward-compatible:
+                        # A2A has no last_metrics attribute, so this is a no-op for the baseline.
+                        if hasattr(self.model, "last_metrics") and self.model.last_metrics:
+                            step_log.update(self.model.last_metrics)
 
                         is_last_batch = batch_idx == (len(train_dataloader) - 1)
                         if not is_last_batch:
