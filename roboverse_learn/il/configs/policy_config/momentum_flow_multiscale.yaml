@@ -53,6 +53,6 @@ prior:
   v_weights: [0.5, 0.3, 0.2]
   gamma: 2.0
 
-source_sigma: 0.02
+source_sigma: 0.15
 lambda_cons: 1.0
 lambda_action: 0.1
