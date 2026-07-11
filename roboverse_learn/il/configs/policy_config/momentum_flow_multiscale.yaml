@@ -1,0 +1,58 @@
+# Momentum Memory Flow v1 — MultiScaleEMA source prior (main method).
+# Flow matching in Legendre coefficient space; source C0 = encode(A_mom) where
+# A_mom(h) = a_t + rho * h * v_mom is a multi-scale EMA momentum extrapolation.
+
+_target_: roboverse_learn.il.policies.momentum_flow.policy.MomentumFlowPolicy
+
+shape_meta: ${shape_meta}
+
+obs_encoder:
+  _target_: roboverse_learn.il.utils.vision.multi_image_obs_encoder.MultiImageObsEncoder
+  shape_meta: ${shape_meta}
+  rgb_model:
+    _target_: roboverse_learn.il.utils.vision.model_getter.get_resnet
+    name: resnet18
+    weights: null
+  resize_shape: null
+  crop_shape: null
+  # constant center crop
+  random_crop: True
+  use_group_norm: True
+  share_rgb_model: False
+  imagenet_norm: True
+
+horizon: ${horizon}
+n_action_steps: ${eval:'${n_action_steps}+${n_latency_steps}'}
+n_obs_steps: ${n_obs_steps}
+
+latent_dim: 512
+
+# Flow matcher (sigma=0: noise comes from the prior, not the matcher)
+flow_matcher:
+  _target_: roboverse_learn.il.utils.flow.flow_matchers.ConditionalFlowMatcher
+  sigma: 0.0
+  num_sampling_steps: 6
+
+# Flow network (63-dim coefficient space; hidden 256 is enough)
+flow_net:
+  hidden_dim: 256
+  num_layers: 4
+  mlp_ratio: 4
+  dropout: 0.0
+
+# Legendre codec
+legendre:
+  horizon: 8
+  K: 6
+  lam: 0.0001
+
+# Source prior (history-as-source, main method)
+prior:
+  type: multiscale_ema
+  ema_betas: [0.3, 0.7, 0.9]
+  v_weights: [0.5, 0.3, 0.2]
+  gamma: 2.0
+
+source_sigma: 0.02
+lambda_cons: 1.0
+lambda_action: 0.1
