@@ -78,6 +78,44 @@ class TorchFlowMatcher(BaseFlowMatcher):
             return x, (traj_history, vel_history)
         return x
 
+    def reverse_sample(self, model, start, num_steps=None, return_traces=False, **kwargs):
+        """Integrate the learned velocity field from data time 1 back to source time 0.
+
+        This is the deterministic flow-reversal operation used by FRS. ``start`` is
+        normally an encoded action chunk. The conditioning arguments must describe
+        the observation under which that action is being inverted.
+        """
+        if num_steps is None:
+            num_steps = self.num_sampling_steps
+        if num_steps <= 0:
+            raise ValueError(f"num_steps must be positive, got {num_steps}")
+
+        x = start
+        dt = 1.0 / num_steps
+
+        if return_traces:
+            traj_history = [x.detach().clone().cpu()]
+            vel_history = [torch.zeros_like(x).cpu()]
+
+        # Euler integration at t = 1, 1-dt, ..., dt.
+        for step in range(num_steps):
+            timestep = torch.full(
+                (x.shape[0],),
+                1.0 - step / num_steps,
+                device=x.device,
+                dtype=x.dtype,
+            )
+            vt = model(x, timestep, **kwargs)
+            x = x - vt * dt
+
+            if return_traces:
+                traj_history.append(x.detach().clone().cpu())
+                vel_history.append(vt.detach().clone().cpu())
+
+        if return_traces:
+            return x, (traj_history, vel_history)
+        return x
+
 
 class ConditionalFlowMatcher(TorchFlowMatcher):
     def __init__(self, num_sampling_steps=6, **kwargs):
