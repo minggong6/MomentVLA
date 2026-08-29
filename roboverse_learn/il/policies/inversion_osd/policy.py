@@ -19,12 +19,15 @@ class InversionOSDFlowMatchingUnetImagePolicy(FlowMatchingUnetImagePolicy):
     This class intentionally supports ``obs_as_global_cond=True`` only. The
     accompanying post-training entry point first inverts the demonstration action
     chunks with a frozen base checkpoint and then supplies those inverse sources in
-    ``batch["inverse_source"]``.
+    ``batch["inverse_source"]``. In the joint stage the source is sampled from
+    the fitted conditional distribution, while OSD targets come from a frozen
+    copy of the base velocity field evaluated on student states.
     """
 
     VALID_STAGES = ("source_only", "joint")
     VALID_INFERENCE_SOURCES = ("gaussian", "learned")
     VALID_QUERY_POINTS = ("midpoint", "both")
+    VALID_OSD_TARGETS = ("teacher", "privileged_endpoint")
 
     def __init__(
         self,
@@ -42,6 +45,7 @@ class InversionOSDFlowMatchingUnetImagePolicy(FlowMatchingUnetImagePolicy):
         preserve_fm_weight: float = 0.15,
         source_nll_weight: float = 0.10,
         source_kl_weight: float = 0.002,
+        osd_target: str = "teacher",
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -76,6 +80,10 @@ class InversionOSDFlowMatchingUnetImagePolicy(FlowMatchingUnetImagePolicy):
         self.preserve_fm_weight = preserve_fm_weight
         self.source_nll_weight = source_nll_weight
         self.source_kl_weight = source_kl_weight
+        self.osd_target = self._validate_choice("osd_target", osd_target, self.VALID_OSD_TARGETS)
+        # The teacher is injected during post-training and deliberately kept out
+        # of the module registry/checkpoint. It is only needed for OSD targets.
+        self._teacher_model = None
         self.last_metrics: Dict[str, float] = {}
 
     @staticmethod
@@ -94,6 +102,16 @@ class InversionOSDFlowMatchingUnetImagePolicy(FlowMatchingUnetImagePolicy):
             source,
             self.VALID_INFERENCE_SOURCES,
         )
+
+    def set_teacher_model(self, teacher_model: torch.nn.Module) -> None:
+        """Attach a frozen velocity-field teacher used only during training."""
+        teacher_model.eval()
+        teacher_model.requires_grad_(False)
+        object.__setattr__(self, "_teacher_model", teacher_model)
+
+    def clear_teacher_model(self) -> None:
+        """Release the optional teacher before serializing or evaluating."""
+        object.__setattr__(self, "_teacher_model", None)
 
     def load_base_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> Dict[str, Tuple[str, ...]]:
         """Load all shape-compatible FM weights while leaving the source at N(0, I)."""
@@ -249,9 +267,23 @@ class InversionOSDFlowMatchingUnetImagePolicy(FlowMatchingUnetImagePolicy):
         for query_state, query_time in self._osd_queries(trace):
             detached_state = query_state.detach()
             prediction = self._velocity(detached_state, query_time, condition)
-            remaining_time = (1.0 - query_time).view(-1, 1, 1).clamp_min(1.0e-4)
-            privileged_velocity = (target - detached_state) / remaining_time
-            osd_losses.append(F.mse_loss(prediction, privileged_velocity.detach()))
+            if self.osd_target == "teacher":
+                if self._teacher_model is None:
+                    raise RuntimeError(
+                        "osd_target='teacher' requires set_teacher_model() during post-training",
+                    )
+                with torch.no_grad():
+                    teacher_prediction = self._teacher_model(
+                        detached_state,
+                        query_time,
+                        local_cond=None,
+                        global_cond=condition,
+                    )
+                osd_losses.append(F.mse_loss(prediction, teacher_prediction))
+            else:
+                remaining_time = (1.0 - query_time).view(-1, 1, 1).clamp_min(1.0e-4)
+                privileged_velocity = (target - detached_state) / remaining_time
+                osd_losses.append(F.mse_loss(prediction, privileged_velocity.detach()))
         osd_loss = torch.stack(osd_losses).mean()
         preserve_loss = self._standard_flow_matching_loss(target, condition)
         loss = (

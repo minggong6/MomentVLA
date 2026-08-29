@@ -78,6 +78,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--source-hidden-dim", type=int, default=512)
     parser.add_argument("--source-temperature", type=float, default=1.0)
     parser.add_argument("--osd-query-points", choices=["midpoint", "both"], default="midpoint")
+    parser.add_argument(
+        "--osd-target",
+        choices=["teacher", "privileged_endpoint"],
+        default="teacher",
+        help="Use frozen-base velocity targets or the expert-endpoint oracle.",
+    )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
@@ -163,11 +169,12 @@ def build_inverse_cache(
     dataset,
     device: torch.device,
     cache_path: Path,
-) -> Tuple[torch.Tensor, Dict[str, Any]]:
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
     num_samples = len(dataset)
     if args.max_cache_samples is not None:
         num_samples = min(num_samples, args.max_cache_samples)
     expected_metadata = {
+        "cache_version": 2,
         "base_checkpoint": checkpoint_identity(args.base_checkpoint),
         "num_samples": num_samples,
         "solver_steps": args.solver_steps,
@@ -178,8 +185,8 @@ def build_inverse_cache(
     }
     if cache_path.is_file():
         cached = torch.load(cache_path, map_location="cpu")
-        if cached.get("metadata") == expected_metadata:
-            return cached["sources"], cached["metrics"]
+        if cached.get("metadata") == expected_metadata and "trajectories" in cached:
+            return cached["sources"], cached["trajectories"], cached["metrics"]
 
     indexed = Subset(IndexedDataset(dataset), range(num_samples))
     loader = DataLoader(
@@ -189,6 +196,12 @@ def build_inverse_cache(
         num_workers=args.num_workers,
     )
     sources = torch.empty(num_samples, base_policy.horizon, base_policy.action_dim)
+    trajectories = torch.empty(
+        num_samples,
+        args.solver_steps + 1,
+        base_policy.horizon,
+        base_policy.action_dim,
+    )
     squared_error_sum = 0.0
     absolute_error_max = 0.0
     element_count = 0
@@ -209,21 +222,25 @@ def build_inverse_cache(
         batch = dataset.postprocess(raw_batch, device)
         condition, target = encode_condition_and_target(base_policy, batch)
         if args.inversion_method == "fixed_point_midpoint":
-            inverse_source = invert_midpoint(
+            inverse_source, inverse_trajectory = invert_midpoint(
                 velocity,
                 target,
                 condition,
                 args.solver_steps,
                 fixed_point_iterations=args.fixed_point_iterations,
+                return_trajectory=True,
             )
         else:
-            inverse_source = midpoint_rollout(
+            _, reverse_trace = midpoint_rollout(
                 velocity,
                 target,
                 condition,
                 args.solver_steps,
                 reverse=True,
+                return_trace=True,
             )
+            inverse_trajectory = list(reversed(reverse_trace.endpoints))
+            inverse_source = inverse_trajectory[0]
         reconstruction = midpoint_rollout(
             velocity,
             inverse_source,
@@ -237,11 +254,13 @@ def build_inverse_cache(
         element_count += error.numel()
         source_square_sum += float(inverse_source.square().sum())
         source_element_count += inverse_source.numel()
+        trajectories[indices.long()] = torch.stack(inverse_trajectory, dim=1).cpu()
 
     metrics = {
         "cycle_rmse": (squared_error_sum / max(element_count, 1)) ** 0.5,
         "cycle_max_abs": absolute_error_max,
         "source_rms": (source_square_sum / max(source_element_count, 1)) ** 0.5,
+        "trajectory_shape": list(trajectories.shape),
         "runtime_seconds": time.perf_counter() - started,
     }
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -250,13 +269,14 @@ def build_inverse_cache(
             "metadata": expected_metadata,
             "metrics": metrics,
             "sources": sources,
+            "trajectories": trajectories,
         },
         cache_path,
     )
-    return sources, metrics
+    return sources, trajectories, metrics
 
 
-def make_inversion_policy(args, cfg, base_state, dataset, device):
+def make_inversion_policy(args, cfg, base_state, dataset, device, teacher_model=None):
     policy_cfg = copy.deepcopy(cfg.policy_config)
     with open_dict(policy_cfg):
         policy_cfg._target_ = (
@@ -269,10 +289,13 @@ def make_inversion_policy(args, cfg, base_state, dataset, device):
         policy_cfg.posttrain_stage = args.method
         policy_cfg.inference_source = "learned"
         policy_cfg.osd_query_points = args.osd_query_points
+        policy_cfg.osd_target = args.osd_target
     policy: InversionOSDFlowMatchingUnetImagePolicy = hydra.utils.instantiate(policy_cfg)
     transfer = policy.load_base_state_dict(base_state)
     policy.set_normalizer(dataset.get_normalizer())
     policy.to(device)
+    if teacher_model is not None:
+        policy.set_teacher_model(teacher_model)
     return policy, policy_cfg, transfer
 
 
@@ -408,6 +431,7 @@ def build_output_config(args, cfg, policy_cfg):
             "source_warmup_steps": args.source_warmup_steps if args.method == "joint" else 0,
             "solver_steps": args.solver_steps,
             "inversion_method": args.inversion_method,
+            "osd_target": args.osd_target,
         }
     return output_cfg
 
@@ -457,6 +481,8 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     set_seed(args.seed + 1)
 
     inverse_sources = None
+    inverse_trajectories = None
+    teacher_model = None
     cache_metrics: Dict[str, Any] = {}
     transfer: Dict[str, Any] = {}
     if args.method == "matched_sft":
@@ -469,13 +495,19 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         cache_path = args.inverse_cache
         if cache_path is None:
             cache_path = args.output_checkpoint.with_suffix(".inverse_cache.pt")
-        inverse_sources, cache_metrics = build_inverse_cache(
+        inverse_sources, _, cache_metrics = build_inverse_cache(
             args,
             base_policy,
             dataset,
             device,
             cache_path,
         )
+        # Keep a frozen copy of the base velocity field for true OSD targets.
+        # The observation encoder is shared with the student and frozen by
+        # default, so only the action model needs to be duplicated.
+        if args.method == "joint" and args.osd_target == "teacher":
+            teacher_model = copy.deepcopy(base_policy.model).to(device).eval()
+            teacher_model.requires_grad_(False)
         # The frozen reference is only needed for inversion. Releasing it before
         # constructing the student avoids holding two full image policies on GPU
         # throughout post-training, which is important for large FM backbones.
@@ -489,6 +521,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             base_state,
             dataset,
             device,
+            teacher_model=teacher_model,
         )
         policy.configure_trainable_parameters(freeze_encoder=not args.train_encoder)
 
@@ -527,6 +560,11 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         max_batches=args.max_eval_batches,
         seed=args.seed + 1000,
     )
+    if hasattr(policy, "clear_teacher_model"):
+        policy.clear_teacher_model()
+    del teacher_model
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     output_cfg = build_output_config(args, cfg, policy_cfg)
     save_checkpoint(args, output_cfg, policy)
     result = {

@@ -6,7 +6,7 @@ questions for the proposal:
 
 1. Can the deployed finite-step flow solver reconstruct expert actions after inversion?
 2. Are inverse seeds predictable from observations beyond a standard-normal baseline?
-3. Does privileged supervision on student-visited states beat matched extra FM training?
+3. Does frozen-teacher supervision on student-visited states beat matched extra FM training?
 """
 
 from __future__ import annotations
@@ -187,27 +187,31 @@ def invert_dataset(
     solver_steps: int,
     fixed_point_iterations: int,
     batch_size: int = 256,
-) -> Tuple[torch.Tensor, Dict[str, float]]:
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, float]]:
     model.eval()
     all_sources = []
+    all_trajectories = []
     squared_error = []
     max_error = []
     for start in range(0, condition.shape[0], batch_size):
         batch_condition = condition[start : start + batch_size]
         batch_action = action[start : start + batch_size]
-        source = invert_euler(
+        source, trajectory = invert_euler(
             model,
             batch_action,
             batch_condition,
             solver_steps,
             fixed_point_iterations=fixed_point_iterations,
+            return_trajectory=True,
         )
         reconstruction = euler_rollout(model, source, batch_condition, solver_steps)
         error = reconstruction - batch_action
         all_sources.append(source)
+        all_trajectories.append(torch.stack(trajectory, dim=1))
         squared_error.append(error.square())
         max_error.append(error.abs())
     sources = torch.cat(all_sources)
+    trajectories = torch.cat(all_trajectories)
     squared_error_tensor = torch.cat(squared_error)
     max_error_tensor = torch.cat(max_error)
     metrics = {
@@ -218,7 +222,7 @@ def invert_dataset(
         "source_std": float(sources.std()),
         "source_rms": float(sources.square().mean().sqrt()),
     }
-    return sources, metrics
+    return sources, trajectories, metrics
 
 
 def train_source(
@@ -259,6 +263,7 @@ def train_matched_sft(
 
 def train_joint_osd(
     student: VelocityMLP,
+    teacher: VelocityMLP,
     source_model: ConditionalGaussianSource,
     condition: torch.Tensor,
     action: torch.Tensor,
@@ -275,6 +280,8 @@ def train_joint_osd(
     )
     history = []
     student.train()
+    teacher.eval()
+    teacher.requires_grad_(False)
     source_model.train()
     dt = 1.0 / solver_steps
 
@@ -300,9 +307,9 @@ def train_joint_osd(
             )
             query_state = state.detach()
             student_velocity = student(query_state, time_value, batch_condition)
-            remaining_time = max(1.0 - solver_index * dt, dt)
-            privileged_velocity = (batch_action - query_state) / remaining_time
-            osd_losses.append(F.mse_loss(student_velocity, privileged_velocity.detach()))
+            with torch.no_grad():
+                teacher_velocity = teacher(query_state, time_value, batch_condition)
+            osd_losses.append(F.mse_loss(student_velocity, teacher_velocity))
 
         osd_loss = torch.stack(osd_losses).mean()
         endpoint_loss = F.mse_loss(endpoint, batch_action)
@@ -448,14 +455,14 @@ def run(args: argparse.Namespace) -> dict:
         batch_size=args.batch_size,
     )
 
-    train_inverse_source, train_cycle = invert_dataset(
+    train_inverse_source, _, train_cycle = invert_dataset(
         base,
         train_condition,
         train_action,
         solver_steps=args.solver_steps,
         fixed_point_iterations=args.fixed_point_iterations,
     )
-    test_inverse_source, test_cycle = invert_dataset(
+    test_inverse_source, _, test_cycle = invert_dataset(
         base,
         test_condition,
         test_action,
@@ -483,9 +490,11 @@ def run(args: argparse.Namespace) -> dict:
     )
 
     joint_student = copy.deepcopy(base)
+    teacher = copy.deepcopy(base)
     joint_source = copy.deepcopy(learned_source)
     joint_history = train_joint_osd(
         joint_student,
+        teacher,
         joint_source,
         train_condition,
         train_action,

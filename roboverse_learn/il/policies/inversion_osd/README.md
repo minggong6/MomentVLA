@@ -24,12 +24,18 @@ The implementation keeps source supervision and action generation coupled throug
 the following loss:
 
 ```text
-L = L_OSD + 0.75 L_endpoint + 0.15 L_FM + 0.10 L_source_NLL + 0.002 L_source_KL
+L = L_OSD(teacher) + 0.75 L_endpoint + 0.15 L_FM + 0.10 L_source_NLL + 0.002 L_source_KL
 ```
 
 `source_only` deliberately freezes the flow and is the critical negative control.
 `matched_sft` receives the same number of additional optimization steps without
 inverse-source or OSD supervision.
+
+The joint rollout starts at a sample from the learned conditional source
+`q_phi(z | c)`, which is fitted to the cached inverse sources. A frozen copy of the
+base velocity field supplies the OSD target at each state visited by the student
+midpoint solver. The previous privileged endpoint target remains available with
+`--osd-target privileged_endpoint` as an ablation.
 
 ## Required three-way post-training run
 
@@ -74,6 +80,9 @@ Each run writes:
 - a standard `.ckpt` containing the converted/post-trained policy;
 - a `.metrics.json` with baseline and post-training validation action RMSE;
 - for inverse-source methods, a reusable `.pt` inverse cache.
+
+The inverse cache contains `sources` with shape `[N, horizon, action_dim]` and
+`trajectories` with shape `[N, solver_steps + 1, horizon, action_dim]`.
 
 The observation encoder is frozen by default so cached inverse labels and visual
 conditions remain stable. Use `--train-encoder` only as a later ablation.

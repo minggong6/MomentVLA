@@ -151,7 +151,8 @@ def invert_midpoint(
     num_steps: int,
     *,
     fixed_point_iterations: int = 8,
-) -> torch.Tensor:
+    return_trajectory: bool = False,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, List[torch.Tensor]]]:
     """Invert the exact deployed explicit-midpoint map by fixed-point iteration.
 
     A forward step is
@@ -168,6 +169,7 @@ def invert_midpoint(
         )
 
     x_next = target
+    reverse_trajectory = [x_next]
     batch_size = target.shape[0]
     dt = 1.0 / num_steps
     for step in reversed(range(num_steps)):
@@ -185,4 +187,7 @@ def invert_midpoint(
             velocity_mid = model(state_mid, time_mid, condition)
             x = x_next - dt * velocity_mid
         x_next = x
+        reverse_trajectory.append(x_next)
+    if return_trajectory:
+        return x_next, list(reversed(reverse_trajectory))
     return x_next

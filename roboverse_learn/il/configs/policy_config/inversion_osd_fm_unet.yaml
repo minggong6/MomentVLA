@@ -39,6 +39,8 @@ inference_source: learned
 # Post-training ablation. Use the dedicated posttrain.py entry point.
 posttrain_stage: joint
 osd_query_points: midpoint
+# True OSD queries the frozen base velocity field on student sampler states.
+osd_target: teacher
 osd_weight: 1.0
 endpoint_weight: 0.75
 preserve_fm_weight: 0.15

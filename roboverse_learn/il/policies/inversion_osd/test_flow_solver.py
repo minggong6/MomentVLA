@@ -66,6 +66,23 @@ class FlowSolverTest(unittest.TestCase):
         )
         torch.testing.assert_close(recovered_source, source, atol=1e-5, rtol=1e-5)
 
+    def test_midpoint_inverse_returns_source_to_target_trajectory(self):
+        source = torch.randn(3, 4)
+        condition = torch.randn(3, 2)
+        model = ContractiveLinearVelocity()
+        target = midpoint_rollout(model, source, condition, 5)
+        recovered_source, trajectory = invert_midpoint(
+            model,
+            target,
+            condition,
+            5,
+            fixed_point_iterations=16,
+            return_trajectory=True,
+        )
+        self.assertEqual(len(trajectory), 6)
+        torch.testing.assert_close(trajectory[0], recovered_source)
+        torch.testing.assert_close(trajectory[-1], target)
+
     def test_reverse_midpoint_round_trip_for_constant_velocity(self):
         source = torch.randn(8, 4)
         condition = torch.randn(8, 2)
