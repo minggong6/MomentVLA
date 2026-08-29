@@ -45,5 +45,8 @@ class Args:
     randomization_seed: int | None = None
     """Seed for reproducible randomization. If None, uses random seed"""
 
+    policy_seed: int | None = None
+    """Base seed for policy sampling; episode i uses policy_seed + i."""
+
     def __post_init__(self):
         log.info(f"Args: {self}")

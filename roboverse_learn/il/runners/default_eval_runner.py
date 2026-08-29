@@ -17,8 +17,19 @@ class DefaultEvalRunner(BaseEvalRunner):
     def _init_policy(self, default_runner: DefaultRunner, **kwargs):
         self.task_name = kwargs.get("task_name")
         payload = torch.load(open(kwargs["checkpoint_path"], "rb"), pickle_module=dill)
-        cfg = payload["cfg"]
-        default_runner.load_payload(payload, exclude_keys=None, include_keys=None)
+        # The caller may apply runtime evaluation overrides (simulator,
+        # observation/action representation, randomization) after loading a
+        # checkpoint. Use the runner's resolved config so those overrides are
+        # not silently discarded when the payload is opened again here.
+        cfg = default_runner.cfg
+        # Keep the output directory selected by the evaluation caller. Loading
+        # the checkpoint's serialized ``_output_dir`` here would overwrite it
+        # (often with ``None``) and make standalone evaluation depend on Hydra.
+        default_runner.load_payload(
+            payload,
+            exclude_keys=None,
+            include_keys=("global_step", "epoch"),
+        )
 
         # get policy from workspace
         policy = default_runner.model

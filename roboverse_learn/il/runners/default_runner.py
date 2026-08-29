@@ -632,7 +632,11 @@ class DefaultRunner(BaseRunner):
         total_success = 0
         total_completed = 0
         all_inference_times = []  # Collect inference times from all steps
+        all_policy_query_times = []  # Excludes cheap action-cache reads
         demo_avg_inference_times = []  # Collect average inference time for each demo
+        all_step_action_deltas = []
+        all_chunk_boundary_jumps = []
+        all_action_accelerations = []
         
         if args.max_demo is None:
             max_demos = args.task_id_range_high - args.task_id_range_low
@@ -645,6 +649,19 @@ class DefaultRunner(BaseRunner):
         ):
             demo_end_idx = min(demo_start_idx + num_envs, num_demos)
             current_demo_idxs = list(range(demo_start_idx, demo_end_idx))
+
+            # Seed before environment randomization/reset as well as before the
+            # policy rollout. Some simulators consume torch/NumPy randomness in
+            # reset, so seeding only after reset does not make paired checkpoint
+            # evaluations start from identical states.
+            policy_seed = getattr(args, "policy_seed", None)
+            if policy_seed is not None:
+                episode_seed = int(policy_seed) + int(demo_start_idx)
+                random.seed(episode_seed)
+                np.random.seed(episode_seed)
+                torch.manual_seed(episode_seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(episode_seed)
 
             # Apply domain randomization before reset
             if randomization_manager is not None and dr_level > 0:
@@ -671,12 +688,26 @@ class DefaultRunner(BaseRunner):
 
             policyRunner.reset()
 
+            # Make stochastic action generation reproducible per episode. This
+            # prevents early termination in one checkpoint from shifting the
+            # random stream for every later demo in a paired comparison.
+            if policy_seed is not None:
+                episode_seed = int(policy_seed) + int(demo_start_idx)
+                random.seed(episode_seed)
+                np.random.seed(episode_seed)
+                torch.manual_seed(episode_seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(episode_seed)
+
             step = 0
             MaxStep = args.max_step
             SuccessOnce = [False] * num_envs
             TimeOut = [False] * num_envs
             images_list = []
             inference_times = []  # Record inference time for each step
+            policy_query_times = []
+            previous_action = None
+            previous_action_delta = None
             print(policyRunner.policy_cfg)
 
             while step < MaxStep:
@@ -693,7 +724,23 @@ class DefaultRunner(BaseRunner):
                 inference_end = time.time()
                 inference_time_ms = (inference_end - inference_start) * 1000
                 inference_times.append(inference_time_ms)
-                
+                if policyRunner.last_policy_queried:
+                    policy_query_times.append(inference_time_ms)
+
+                current_action = policyRunner.last_action_tensor
+                if current_action is not None:
+                    current_action = current_action.detach().float().cpu()
+                    if previous_action is not None:
+                        action_delta = current_action - previous_action
+                        all_step_action_deltas.extend(action_delta.norm(dim=-1).tolist())
+                        if policyRunner.last_policy_queried:
+                            all_chunk_boundary_jumps.extend(action_delta.norm(dim=-1).tolist())
+                        if previous_action_delta is not None:
+                            action_acceleration = action_delta - previous_action_delta
+                            all_action_accelerations.extend(action_acceleration.norm(dim=-1).tolist())
+                        previous_action_delta = action_delta
+                    previous_action = current_action
+
                 log.debug(f"Step {step} | Inference time: {inference_time_ms:.2f}ms")
 
                 for round_i in range(action_set_steps):
@@ -717,6 +764,7 @@ class DefaultRunner(BaseRunner):
             
             # Collect inference times for overall statistics
             all_inference_times.extend(inference_times)
+            all_policy_query_times.extend(policy_query_times)
             demo_avg_inference_times.append(avg_inference_time)  # Store demo-level average
 
             SuccessEnd = success.tolist()
@@ -757,8 +805,21 @@ class DefaultRunner(BaseRunner):
         # Calculate overall inference time statistics
         overall_total_steps = len(all_inference_times)
         overall_avg_inference_time = sum(all_inference_times) / overall_total_steps if overall_total_steps > 0 else 0
+        overall_num_policy_queries = len(all_policy_query_times)
+        overall_avg_policy_query_time = (
+            sum(all_policy_query_times) / overall_num_policy_queries if overall_num_policy_queries > 0 else 0
+        )
         overall_min_inference_time = min(all_inference_times) if all_inference_times else 0
         overall_max_inference_time = max(all_inference_times) if all_inference_times else 0
+        mean_step_action_delta = (
+            sum(all_step_action_deltas) / len(all_step_action_deltas) if all_step_action_deltas else 0
+        )
+        mean_chunk_boundary_jump = (
+            sum(all_chunk_boundary_jumps) / len(all_chunk_boundary_jumps) if all_chunk_boundary_jumps else 0
+        )
+        mean_action_acceleration = (
+            sum(all_action_accelerations) / len(all_action_accelerations) if all_action_accelerations else 0
+        )
         
         # Calculate STD of demo-level average inference times
         num_demos_evaluated = len(demo_avg_inference_times)
@@ -773,6 +834,15 @@ class DefaultRunner(BaseRunner):
         log.info(f"FINAL RESULTS: Overall Avg Inference Time = {overall_avg_inference_time:.2f}ms (STD across demos: {demo_avg_std:.2f}ms), "
                  f"Min: {overall_min_inference_time:.2f}ms, Max: {overall_max_inference_time:.2f}ms, "
                  f"Total Steps: {overall_total_steps}")
+        log.info(
+            f"FINAL RESULTS: Avg Policy Query Time = {overall_avg_policy_query_time:.2f}ms "
+            f"over {overall_num_policy_queries} generated chunks"
+        )
+        log.info(
+            f"FINAL RESULTS: Mean Step Delta = {mean_step_action_delta:.6f}, "
+            f"Chunk Boundary Jump = {mean_chunk_boundary_jump:.6f}, "
+            f"Action Acceleration = {mean_action_acceleration:.6f}"
+        )
         
         with open(base_eval_dir.joinpath("final_stats.txt"), "w") as f:
             f.write(f"=== Success Statistics ===\n")
@@ -790,6 +860,12 @@ class DefaultRunner(BaseRunner):
             f.write(f"STD of Demo Avg Inference Time: {demo_avg_std:.2f}ms\n")
             f.write(f"Min Inference Time: {overall_min_inference_time:.2f}ms\n")
             f.write(f"Max Inference Time: {overall_max_inference_time:.2f}ms\n")
+            f.write(f"Policy Query Count: {overall_num_policy_queries}\n")
+            f.write(f"Average Policy Query Time: {overall_avg_policy_query_time:.2f}ms\n")
+            f.write(f"\n=== Action Continuity Statistics ===\n")
+            f.write(f"Mean Step Action Delta: {mean_step_action_delta:.8f}\n")
+            f.write(f"Mean Chunk Boundary Jump: {mean_chunk_boundary_jump:.8f}\n")
+            f.write(f"Mean Action Acceleration: {mean_action_acceleration:.8f}\n")
         env.close()
 
     def run(

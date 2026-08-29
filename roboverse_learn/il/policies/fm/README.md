@@ -29,3 +29,9 @@ Inside `il_run.sh` you can toggle `train_enable` / `eval_enable`, set task names
 
 - Yaron Lipman et al., "Flow Matching for Generative Modeling." (2023).
 - William Peebles and Jun-Yan Zhu, "DiT: Diffusion Models with Transformers." (2023).
+## Inversion-source post-training
+
+The `fm_unet` checkpoint can be adapted with cached action-chunk inversion and
+on-sampler distillation. See
+`roboverse_learn/il/policies/inversion_osd/README.md` for the three-way ablation
+protocol and runnable commands.

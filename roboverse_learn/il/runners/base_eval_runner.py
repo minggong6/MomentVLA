@@ -31,6 +31,8 @@ class BaseEvalRunner:
         self.robot_ik = None
         self.curobo_n_dof = None
         self.action_cache = []
+        self.last_policy_queried = False
+        self.last_action_tensor = None
         self.__post_init__()
 
     def _init_policy(self, **kwargs):
@@ -188,10 +190,12 @@ class BaseEvalRunner:
         # This is critical for action-to-action flow policies like VITA
         processed_obs = self.process_obs(obs)
         self.update_obs(processed_obs)
-        
+
+        self.last_policy_queried = False
         if len(self.action_cache) > 0:
             curr_action = self.action_cache.pop(0)
         else:
+            self.last_policy_queried = True
             action_chunk = self.predict_action(
                 None  # Don't pass obs again since we already updated it
             )  # shape: (action_chunk_steps, num_envs, action_dim)
@@ -209,6 +213,7 @@ class BaseEvalRunner:
                 curr_action = self.action_cache.pop(0)
 
         self.step += 1
+        self.last_action_tensor = curr_action.detach().clone()
         assert curr_action.shape == (
             self.num_envs,
             len(self.scenario.robots[0].joint_limits.keys()),
@@ -349,4 +354,6 @@ class BaseEvalRunner:
 
     def reset(self):
         self.action_cache = []
+        self.last_policy_queried = False
+        self.last_action_tensor = None
         self.step = 0
