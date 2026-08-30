@@ -185,3 +185,39 @@ Artifacts are under
 `/data/jhr/runs/inversion_osd_real/diffusion_opsd_ema_20260830/` on `jhr`, with
 the checkpoint in `diffusion_opsd_ema.ckpt`, training metrics in
 `diffusion_opsd_ema.metrics.json`, and the 50-demo log in `eval50/eval.log`.
+
+## Pure DiffusionOPSD ablation
+
+The inversion source and privileged correction were then removed entirely.  The
+pure variant has one action Flow, starts every rollout from Gaussian noise, and
+uses only sampler-state distillation.  A frozen teacher uses eight midpoint
+steps while the student and behavior snapshot use four.  The teacher's
+high-step endpoint is converted to a remaining-time average velocity at each
+detached behavior query.  This teacher/student step-count difference is
+necessary: if an identical four-step student is initialized from the same
+teacher and is asked to match the teacher's instantaneous velocity, the loss is
+exactly zero and no training can occur.
+
+The run used 100 outer iterations, five inner updates, all 9,357 training
+chunks, and the same 50-demo evaluation protocol:
+
+| Method | Success | Boundary jump | Action acceleration | Query time/chunk |
+|---|---:|---:|---:|---:|
+| Base FM | 15/50 = 30% | 0.4210 | 0.3485 | 44.87 ms |
+| Pure DiffusionOPSD | **20/50 = 40%** | 0.4689 | 0.4060 | 78.05 ms |
+
+The offline executed-chunk RMSE changed from `0.1438` to `0.1481`, so the
+improvement did not come from lower held-out action error.  On the paired
+episodes, pure DiffusionOPSD changed 9 Base failures into successes and 4 Base
+successes into failures; the exact McNemar test gives `p=0.267`.  This is a
+promising but inconclusive 10-point estimate from 50 episodes.  More
+importantly, the continuity metrics became worse, so this version should not be
+described as a smoothness improvement.  It suggests that sampler-state
+distillation may improve task outcomes through a different change in the
+action field, while also showing that endpoint distillation alone does not
+control chunk-to-chunk jumps.
+
+Pure implementation files are
+`pure_diffusion_opsd_policy.py`, `posttrain_pure_diffusion_opsd.py`, and
+`test_pure_diffusion_opsd.py`.  Its checkpoint and evaluation log are under
+`/data/jhr/runs/inversion_osd_real/pure_diffusion_opsd_20260830/` on `jhr`.
