@@ -124,3 +124,36 @@ will likely repeat the same offline-metric improvement without task-success gain
 
 Raw training metrics and simulator logs are under
 `results/close_box_20260829/`.
+
+## DiffusionOPSD-style follow-up
+
+The repository now includes a separate, inference-consistent post-training
+variant in `diffusion_opsd_policy.py` and `posttrain_diffusion_opsd.py`.  It is
+kept separate from the strict OPSD implementation above.  Its loop is:
+
+1. Freeze a behavior snapshot and roll it out with the deployed midpoint
+   solver, including the learned source flow.
+2. Build bounded privileged velocity targets from the frozen base teacher and
+   the cached inversion trajectory.
+3. Fit the student for a finite number of inner updates on the detached states
+   visited by that snapshot, then refresh the snapshot with EMA.
+
+This is still offline: observations and inverse trajectories come only from
+the demonstration dataset.  "On-policy" refers to the internal sampler states,
+not to collecting new robot-environment rollouts.  The implementation records
+both the target correction and the loss reduction actually realized on the
+fixed behavior queries, so an offline fit improvement is not confused with a
+closed-loop success improvement.
+
+Example server command (outputs should remain under `/data`):
+
+```bash
+PYTHONUNBUFFERED=1 TMPDIR=/data/jhr/tmp_diffusion_opsd \
+python -m roboverse_learn.il.policies.inversion_osd.posttrain_diffusion_opsd \
+  --base-checkpoint /data/jhr/runs/inversion_osd_real/posttrain_small/base_nfe4.ckpt \
+  --output-checkpoint /data/jhr/runs/inversion_osd_real/diffusion_opsd_ema_20260830/diffusion_opsd_ema.ckpt \
+  --reference-cache /data/jhr/runs/inversion_osd_real/e2e_joint_20260830/reference_cache_1024.pt \
+  --outer-steps 100 --inner-steps 5 --batch-size 6 --max-cache-samples 1024 \
+  --solver-steps 4 --source-solver-steps 2 --behavior-ema-decay 0.95 \
+  --correction-gain 1.0 --max-correction-norm 0.25
+```
