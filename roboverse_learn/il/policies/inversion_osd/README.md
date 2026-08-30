@@ -12,6 +12,11 @@ result are documented in `REAL_TASK_ADAPTIVE_SOURCE_RESULTS.md`.  It uses
 `adaptive_policy.py` and `posttrain_adaptive.py`; unlike the inversion experiment
 below, it deliberately uses no cached inverse labels or auxiliary losses.
 
+The subsequent strict test that restores exact inverse sources, treats source
+selection as its own finite-step flow, and performs privileged OPSD on student-visited
+states is documented in `STRICT_OPSD_REAL_TASK_RESULTS.md`.  Its implementation is in
+`strict_opsd_policy.py` and `posttrain_strict_opsd.py`.
+
 ## Real-policy hypothesis
 
 For every normalized demonstration action chunk `a*`, invert the frozen base flow
