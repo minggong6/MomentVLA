@@ -157,3 +157,31 @@ python -m roboverse_learn.il.policies.inversion_osd.posttrain_diffusion_opsd \
   --solver-steps 4 --source-solver-steps 2 --behavior-ema-decay 0.95 \
   --correction-gain 1.0 --max-correction-norm 0.25
 ```
+
+### First real-task result
+
+The first full run used 100 outer iterations, five inner updates per iteration,
+1,024 cached inverse references, four action-flow midpoint steps, and the same
+50-demo `close_box` evaluation protocol as the strict ablations:
+
+| Method | Success | Boundary jump | Action acceleration | Query time/chunk |
+|---|---:|---:|---:|---:|
+| Base FM | 15/50 = 30% | 0.4210 | 0.3485 | 44.87 ms |
+| Inversion source only | 9/50 = 18% | 0.2789 | 0.2545 | 56.42 ms |
+| Strict OPSD only | 7/50 = 14% | 0.5194 | 0.7256 | 41.82 ms |
+| Strict joint | 8/50 = 16% | 0.3553 | 0.4969 | 59.74 ms |
+| DiffusionOPSD-style | **14/50 = 28%** | **0.3118** | **0.2718** | 57.43 ms |
+
+The new method reduced held-out executed-chunk RMSE from `0.1438` to `0.1307`
+and improved both continuity diagnostics, but was two percentage points below
+the Base success rate.  With 50 episodes this difference is not evidence of a
+statistically reliable degradation or improvement; the important conclusion is
+that offline action fit and smoother chunk transitions did not translate into
+higher closed-loop success.  The run therefore supports retaining the
+fixed-query/EMA implementation as a clean test bed, but not claiming a task
+success gain from this first correction target.
+
+Artifacts are under
+`/data/jhr/runs/inversion_osd_real/diffusion_opsd_ema_20260830/` on `jhr`, with
+the checkpoint in `diffusion_opsd_ema.ckpt`, training metrics in
+`diffusion_opsd_ema.metrics.json`, and the 50-demo log in `eval50/eval.log`.
